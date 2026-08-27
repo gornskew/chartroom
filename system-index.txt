@@ -1,0 +1,2 @@
+bsk-astro.asd
+chartroom.asd

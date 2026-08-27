@@ -1,0 +1,84 @@
+# Copyright © 2026 Gornskew Enterprises
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as
+# published by the Free Software Foundation, either version 3 of the
+# License, or (at your option) any later version.  Distributed WITHOUT
+# ANY WARRANTY; see <https://www.gnu.org/licenses/agpl-3.0.html>.
+
+# GitLab CI for the chartroom image (gornskew/chartroom on Docker
+# Hub).
+#
+# Every push to master rebuilds the chamber from docker/ and PUTS THE
+# ENGINE THROUGH ITS PACES BEFORE PUSHING: the room must muster
+# healthy, the bridge must answer a hail, and the engine must reckon
+# a textbook orbit correctly — all before the :trial tag moves on the
+# Hub.  A broken image therefore fails the pipeline instead of
+# shipping; the tag on the Hub is always a verified chamber.
+#
+# Runner: balaram (shell executor, tag "amd64"), same leg the sibling
+# gornskew repos build on.  amd64 only for now.
+#
+# Docker Hub auth: the gitlab-runner user on balaram carries a
+# persistent gornskew docker login; if DOCKERHUB_USER/DOCKERHUB_TOKEN
+# CI variables are set, they are used explicitly instead.
+
+stages:
+  - build
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master"
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+build-verify-push:
+  stage: build
+  tags:
+    - amd64
+  variables:
+    TEST_CONTAINER: chartroom-ci-$CI_JOB_ID
+  before_script:
+    - if [ -n "$DOCKERHUB_TOKEN" ]; then echo "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USER" --password-stdin; fi
+    - df -h || true
+  script:
+    - docker build -t gornskew/chartroom:trial docker/
+    # The paces, in two movements:
+    #   1. the room musters healthy (the bridge's own ping answers);
+    #   2. the engine reckons a textbook orbit -- elem2rv on a near-
+    #      circular a=7000 km LEO must return |r| within a hair of
+    #      a(1-e) and a sane circular speed.
+    - docker run -d --name "$TEST_CONTAINER" gornskew/chartroom:trial
+    - |
+      set -e
+      # movement 1: the muster
+      deadline=$((SECONDS+120))
+      while :; do
+        status=$(docker inspect -f '{{.State.Health.Status}}' "$TEST_CONTAINER")
+        echo "chamber: $status (${SECONDS}s)"
+        [ "$status" = healthy ] && break
+        if [ $SECONDS -ge $deadline ]; then echo "the room never mustered healthy"; docker logs "$TEST_CONTAINER" | tail -40; exit 1; fi
+        sleep 5
+      done
+      # movement 2: the reckoning
+      docker exec -i "$TEST_CONTAINER" python - <<'PACES'
+      import json, math, urllib.request
+      ping = json.load(urllib.request.urlopen("http://localhost:9110/chartroom/ping", timeout=5))
+      print("ping:", ping)
+      assert ping.get("service") == "bsk-bridge", ping
+      req = json.dumps({"mu": 398600.4418, "a": 7000.0, "e": 0.001,
+                        "i": 0.5, "Omega": 0.3, "omega": 0.2, "f": 0.0}).encode()
+      out = json.load(urllib.request.urlopen(
+          urllib.request.Request("http://localhost:9110/chartroom/elem2rv", data=req,
+                                 headers={"Content-Type": "application/json"}), timeout=10))
+      rmag = math.sqrt(sum(x*x for x in out["r"]))
+      vmag = math.sqrt(sum(x*x for x in out["v"]))
+      print(f"|r| = {rmag:.3f} km (expect ~6993), |v| = {vmag:.4f} km/s (expect ~7.55)")
+      assert abs(rmag - 7000.0*(1-0.001)) < 1.0, rmag
+      assert 7.4 < vmag < 7.7, vmag
+      print("the engine reckons true")
+      PACES
+    - docker push gornskew/chartroom:trial
+  after_script:
+    - docker rm -f "$TEST_CONTAINER" 2>/dev/null || true
+    # Tags move every build; keep the dangling layers from accreting.
+    - docker image prune -f || true
