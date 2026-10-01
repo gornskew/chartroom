@@ -7,78 +7,82 @@
 # ANY WARRANTY; see <https://www.gnu.org/licenses/agpl-3.0.html>.
 
 # GitLab CI for the chartroom image (gornskew/chartroom on Docker
-# Hub).
+# Hub), multi-arch: linux/amd64 and linux/arm64.
 #
-# Every push to master rebuilds the chamber from docker/ and PUTS THE
-# ENGINE THROUGH ITS PACES BEFORE PUSHING: the room must muster
-# healthy, the bridge must answer a hail, and the engine must reckon
-# a textbook orbit correctly — all before the :trial tag moves on the
-# Hub.  A broken image therefore fails the pipeline instead of
-# shipping; the tag on the Hub is always a verified chamber.
+# Every push to master rebuilds the chamber from docker/ on each
+# architecture natively and PUTS THE ENGINE THROUGH ITS PACES BEFORE
+# PUSHING (docker/paces.sh): the room must muster healthy, the bridge
+# must answer a hail, and the engine must reckon a textbook orbit
+# correctly.  Each leg pushes its arch-suffixed tag (trial-amd64,
+# trial-arm64); the stitch then merges them into the canonical :trial.
+# A broken image on either architecture fails the pipeline instead of
+# shipping, and :trial does not move.
 #
-# Runner: balaram (shell executor, tag "amd64"), same leg the sibling
-# gornskew repos build on.  amd64 only for now.
+# Runners (gitlab.genworks.com):
+#   amd64 -- balaram (shell executor, tag "amd64").
+#   arm64 -- the Mac mini (docker executor, tag "arm64").  The bsk
+#            wheel on PyPI is published for manylinux aarch64, so this
+#            leg installs it as quickly as amd64 does.
 #
-# Docker Hub auth: the gitlab-runner user on balaram carries a
-# persistent gornskew docker login; if DOCKERHUB_USER/DOCKERHUB_TOKEN
-# CI variables are set, they are used explicitly instead.
+# Docker Hub auth: DOCKERHUB_USER/DOCKERHUB_TOKEN, set on the gornskew
+# group; the docker executor has no other login.  balaram's shell
+# runner also carries a persistent gornskew login.
 
 stages:
   - build
+  - manifest
+
+variables:
+  IMAGE: gornskew/chartroom
 
 workflow:
   rules:
     - if: $CI_COMMIT_BRANCH == "master"
     - if: $CI_PIPELINE_SOURCE == "web"
 
-build-verify-push:
+default:
+  image: docker:29.6.2
+  before_script:
+    # docker CLI images are alpine: the paces need bash.  Shell
+    # executors have no apk (and already have bash).
+    - if command -v apk >/dev/null; then apk add --no-cache bash; fi
+    - if [ -n "$DOCKERHUB_TOKEN" ]; then echo "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USER" --password-stdin; fi
+    - df -h || true
+  after_script:
+    # Tags move every build; keep the dangling layers from accreting.
+    - docker image prune -f || true
+
+# One build leg per architecture: build, prove the engine on that very
+# architecture, push the arch-suffixed tag.
+.build-leg:
   stage: build
+  script:
+    - docker build -t "$IMAGE:trial-$ARCH" docker/
+    - bash docker/paces.sh "$IMAGE:trial-$ARCH" "chartroom-ci-$CI_JOB_ID"
+    - docker push "$IMAGE:trial-$ARCH"
+
+build-amd64:
+  extends: .build-leg
   tags:
     - amd64
   variables:
-    TEST_CONTAINER: chartroom-ci-$CI_JOB_ID
-  before_script:
-    - if [ -n "$DOCKERHUB_TOKEN" ]; then echo "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USER" --password-stdin; fi
-    - df -h || true
+    ARCH: amd64
+
+build-arm64:
+  extends: .build-leg
+  tags:
+    - arm64
+  variables:
+    ARCH: arm64
+
+# The single manifest pass per pipeline: merges the arch-suffixed tags
+# into the canonical multi-arch :trial.  Never list the canonical tag
+# itself as a source -- imagetools would fold the previous manifest in
+# each time.
+stitch-manifests:
+  stage: manifest
+  tags:
+    - arm64
   script:
-    - docker build -t gornskew/chartroom:trial docker/
-    # The paces, in two movements:
-    #   1. the room musters healthy (the bridge's own ping answers);
-    #   2. the engine reckons a textbook orbit -- elem2rv on a near-
-    #      circular a=7000 km LEO must return |r| within a hair of
-    #      a(1-e) and a sane circular speed.
-    - docker run -d --name "$TEST_CONTAINER" gornskew/chartroom:trial
-    - |
-      set -e
-      # movement 1: the muster
-      deadline=$((SECONDS+120))
-      while :; do
-        status=$(docker inspect -f '{{.State.Health.Status}}' "$TEST_CONTAINER")
-        echo "chamber: $status (${SECONDS}s)"
-        [ "$status" = healthy ] && break
-        if [ $SECONDS -ge $deadline ]; then echo "the room never mustered healthy"; docker logs "$TEST_CONTAINER" | tail -40; exit 1; fi
-        sleep 5
-      done
-      # movement 2: the reckoning
-      docker exec -i "$TEST_CONTAINER" python - <<'PACES'
-      import json, math, urllib.request
-      ping = json.load(urllib.request.urlopen("http://localhost:9110/chartroom/ping", timeout=5))
-      print("ping:", ping)
-      assert ping.get("service") == "bsk-bridge", ping
-      req = json.dumps({"mu": 398600.4418, "a": 7000.0, "e": 0.001,
-                        "i": 0.5, "Omega": 0.3, "omega": 0.2, "f": 0.0}).encode()
-      out = json.load(urllib.request.urlopen(
-          urllib.request.Request("http://localhost:9110/chartroom/elem2rv", data=req,
-                                 headers={"Content-Type": "application/json"}), timeout=10))
-      rmag = math.sqrt(sum(x*x for x in out["r"]))
-      vmag = math.sqrt(sum(x*x for x in out["v"]))
-      print(f"|r| = {rmag:.3f} km (expect ~6993), |v| = {vmag:.4f} km/s (expect ~7.55)")
-      assert abs(rmag - 7000.0*(1-0.001)) < 1.0, rmag
-      assert 7.4 < vmag < 7.7, vmag
-      print("the engine reckons true")
-      PACES
-    - docker push gornskew/chartroom:trial
-  after_script:
-    - docker rm -f "$TEST_CONTAINER" 2>/dev/null || true
-    # Tags move every build; keep the dangling layers from accreting.
-    - docker image prune -f || true
+    - docker buildx imagetools create -t "$IMAGE:trial" "$IMAGE:trial-amd64" "$IMAGE:trial-arm64"
+    - docker buildx imagetools inspect "$IMAGE:trial"
