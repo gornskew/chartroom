@@ -4,7 +4,7 @@
 # license, unmodified) — nothing is copied into this repo. Run inside
 # any gcc container/host whose glibc is <= the engineer's (trixie 2.41):
 #
-#   docker run --rm -v /home/dcooper8/projects:/projects -w \
+#   docker run --rm -v "$HOME/projects:/projects" -w \
 #     /projects/gs/chartroom/cbits gcc:13-bookworm make
 #
 # The result lands in ../lib/libbskastro.so, loadable from any container
